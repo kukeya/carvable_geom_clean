@@ -569,7 +569,7 @@ class FastFieldContext:
         env['CUDA_CACHE_PATH']=str(cache/'cuda')
         self._proc=subprocess.Popen([python or _WORKER,'-u','-m',
                                       'fogas_trilinear_finish_clean.worker',str(child.fileno())],
-                                     env=env,pass_fds=(child.fileno(),),stderr=self._err)
+                                     env=env,cwd=Path(__file__).resolve().parents[1],pass_fds=(child.fileno(),),stderr=self._err)
         child.close()
         try:
             self.info,_=receive(current)

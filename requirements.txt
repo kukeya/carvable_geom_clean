@@ -26,3 +26,5 @@ dash==2.18.2
 plotly==5.24.1
 pillow==11.3.0
 pywavelets==1.8.0
+nvidia-ml-py==13.620.70
+pytest==8.4.2

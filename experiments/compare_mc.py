@@ -76,10 +76,10 @@ class Trace(ReleaseObserver):
                 self.snapshots.append(name)
 
     def measure(self, name, fn, *args, **kwargs):
-        before = self.clock.times['io_and_debug_s']
+        before = self.clock.times['io_and_eval_s']
         start = self.clock.stamp()
         result = fn(*args, **kwargs)
-        dt = self.clock.stamp()-start-(self.clock.times['io_and_debug_s']-before)
+        dt = self.clock.stamp()-start-(self.clock.times['io_and_eval_s']-before)
         self.timing.append(dict(update=self.step, stage=name, ms=dt*1000))
         return result
 

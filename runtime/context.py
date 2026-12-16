@@ -73,6 +73,8 @@ class RuntimeContext:
         self.growth=self.run/'growth'/self.model
         self.cache=root/'cache'
         self.cache.mkdir()
+        (self.cache/'optix').mkdir()
+        os.environ['OPTIX_CACHE_PATH']=str(self.cache/'optix')
         # No inherited FOGAS override, including warm/replay manifests or alternate runtimes.
         for name in tuple(os.environ):
             if name.startswith(('FOGAS_','BATCH200_')):os.environ.pop(name)
@@ -105,8 +107,16 @@ class RuntimeContext:
         # The frozen seed builder consumes an oriented normalized OFF in its own import namespace.
         settings=self.root/'tool_settings.json'
         put(settings,self.config.defaults())
-        subprocess.run([sys.executable,'-Bu',str(self.runtime/'input/from_mesh.py'),'--mesh',str(mesh),
-            '--settings',str(settings),'--model',self.model,'--gpu',str(self.device),'--output',str(self.source)],cwd=self.runtime,check=True)
+        if not hasattr(self,'seed_worker'):
+            self.seed_worker=subprocess.Popen([sys.executable,'-Bu',str(Path(__file__).with_name('seed_service.py'))],
+                cwd=self.runtime,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+            self.stack.callback(self.close_seed)
+        cmd=['from_mesh','--mesh',str(mesh),'--settings',str(settings),'--model',self.model,
+             '--gpu',str(self.device),'--output',str(self.source)]
+        self.seed_worker.stdin.write(json.dumps(cmd)+'\n')
+        self.seed_worker.stdin.flush()
+        status=json.loads(self.seed_worker.stdout.readline())
+        if not status.get('ok'):raise RuntimeError(status['error'])
         self.audit['input_sha256']=digest(mesh)
         import numpy as np
         folder=self.source/'seed'
@@ -125,3 +135,62 @@ class RuntimeContext:
 
     def __exit__(self,*errors):
         self.stack.close()
+
+    def warmup(self,solve,observer_cls,*,enable_nvtx=False):
+        """Prime one synthetic case, keeping device, pipeline, buffers and V6 worker alive."""
+        import numpy as np
+        import torch,trimesh
+        model,root=self.model,self.root
+        session_paths=list(sys.path)
+        old_audit=self.audit.copy()
+        self.profile.nvtx=torch.cuda.nvtx if enable_nvtx else None
+        self.warming=True
+        self.model='reference_dragon'  # valid solver ID, synthetic mesh, no archived Dragon data
+        self.root=root/'warm'
+        self.root.mkdir()
+        self.source=self.root/'input'
+        self.run=self.root/'run'
+        self.growth=self.run/'growth'/self.model
+        os.environ['FOGAS_RUN_DIR']=str(self.run)
+        path=self.root/'toy.off'
+        toy=trimesh.creation.icosphere(subdivisions=2,radius=6.13*self.config.scale)
+        toy.apply_scale([1.03,.94,1.17])
+        toy.apply_translation(np.array([.022,.07,.042])*self.config.scale)
+        toy.export(path)
+        self.palette=torch.tensor(np.asarray(read(PACKAGE/'assets/directions_401.json')['directions'],dtype=np.float32),
+                                  dtype=torch.float64,device='cuda')
+        result=solve(self,path,observer_cls(self))
+        if len(self.profile.rows)!=1 or self.worker.requests!=1:
+            raise RuntimeError('incomplete warm chain')
+        record=dict(faces=len(toy.faces),growth_rounds=1,finishing_rounds=result['rounds'],
+                    initial=self.audit['initial_counts'],status=result['status'],pipeline=self.rays.builds,
+                    warm_timing=self.profile.report())
+        self.worker.requests=0
+        self.worker.residency.clear()
+        self.product=None
+        self.v6_worker.reset_case()
+        self.history=[]
+        self.initial_refreshes=self.rays.refreshes+1
+        self.root=root
+        self.source=root/'input'
+        self.run=root/'run'
+        self.model=model
+        self.growth=self.run/'growth'/model
+        self.audit=old_audit
+        self.audit['warmup']=record
+        self.audit['v6_python']=sys.executable
+        os.environ['FOGAS_RUN_DIR']=str(self.run)
+        self.warming=False
+        # Remove per-model globals and bound closures, not native modules or CUDA state.
+        for name,module in tuple(sys.modules.items()):
+            src=getattr(module,'__file__',None)
+            if src and str(src).startswith(str(self.runtime)+'/') and name!='cg_native' and not name.startswith(('fogas_trilinear_finish_clean','fogas_field_carving')):
+                sys.modules.pop(name,None)
+        sys.path[:]=session_paths
+        gc.collect()
+        self.profile=SyncProfiler(device=0,enable_nvtx=enable_nvtx)
+
+    def close_seed(self):
+        self.seed_worker.stdin.close()
+        self.seed_worker.wait()
+        self.seed_worker.stdout.close()

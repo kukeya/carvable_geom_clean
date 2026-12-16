@@ -46,3 +46,19 @@ bash carvable_geom_clean/experiments/launch.sh verify_migration \
 ## 第三方来源
 
 `native/vendor/libigl` 是几何计算所需的 libigl 头文件子集，保留原始版权与 MPL 2.0 许可。raytri.c 附带源文件的公有领域声明。fVDB、OptiX SDK、CUDA 和其他外部库由构建或运行环境提供。
+
+## 单卡同步计时
+
+使用构建扩展时的 Python 环境，安装 requirements.txt。若把监测依赖安装在单独目录，可以把 CG_PROFILER_DEPS 指向该目录。下列命令从本目录执行，输出目录必须尚不存在。
+
+```bash
+python -B -m pytest -q tests/test_profiler.py
+bash experiments/launch.sh sync_benchmark --gpu 0 --model thingi10k_423069 \
+    --output "$PWD/../refactor_workspace/sync_profile/new/thingi10k_423069"
+```
+
+入口在导入求解器前固定线程，检查空卡并持有会话锁。可用 --nvtx 打开标注，正式基准保持关闭。输入来自黄金档案的 normalized.off，种子由本次会话重建。冷启动从启动解释器前开始，包含空卡预检和合成椭球的一轮预热。预热复用 OptiX 管线、刀轴表、闭运算缓冲及种子和收尾服务，真实模型重新建加速结构。预热覆盖的是执行路径，不能保证其他形状不会触发不同的延迟编译或内存扩容。
+
+单件墙钟从内存文件系统中的输入就绪开始，到内部验收并返回终态结束。每轮单独计时，嵌套阶段从父项扣除，局部曲率和表面采样归入提面。首次观测归入初始化。轮间停机判断和框架开销可能体现在顶层残差。临时协议文件仅使用 /dev/shm，保留序列化成本。NullObserver 不写帧。为核对黄金基线，停表后单独导出终态并进行几何核验，耗时计入 io_and_eval_s。仅使用支持 Linux NVML 进程显存计数的独占设备。NVML 峰值是采样下界，PyTorch 的两个计数仅覆盖主进程的 PyTorch 分配器。
+
+receipt.json 中 profile.timing.rounds 是逐轮记录。equivalence.json 的 passed 独立于计时闭合状态。请同时查看两项判定。可用 python experiments/timing_report.py 跟模型输出目录重新生成 Markdown 到标准输出。

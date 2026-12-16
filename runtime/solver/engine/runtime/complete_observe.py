@@ -66,7 +66,7 @@ def observe(state,oracle,folder,*,seed=0,count=80000,progress=None,persist=False
         if persist:
             np.savez_compressed(folder/'observation.npz',**obs);mesh.export(folder/'C_proxy.ply')
         report['persist_seconds']=time.perf_counter()-started-report['total_seconds']
-        (folder/'observation.json').write_text(json.dumps(report,ensure_ascii=False,indent=2,default=lambda x:x.item() if isinstance(x,np.generic) else x.tolist()))
+        if persist:(folder/'observation.json').write_text(json.dumps(report,ensure_ascii=False,indent=2,default=lambda x:x.item() if isinstance(x,np.generic) else x.tolist()))
         if progress:progress(dict(stage='complete_solid_collision',unreachable=report['unreachable'],seconds=report['total_seconds']))
         return obs,report
     finally:scene.close()

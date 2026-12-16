@@ -108,13 +108,6 @@ def install(original,report):
                     model_bad=int((obs['unreachable_mask']&~mask).sum()),base_bad=int((obs['unreachable_mask']&mask).sum()),
                     model_count=int((~mask).sum()),base_count=int(mask.sum()),
                     geometry='Current model exactly clipped at the independent plane; fixture is display-only.')
-        n=int(Path(args[2]).parent.name.rsplit('_',1)[-1])
-        d=OUT/'shadows';d.mkdir(exist_ok=True)
-        binary=d/f'round_{n:06d}.bin'
-        LAST['mask'].astype('u1').tofile(binary)
-        (d/f'round_{n:06d}.json').write_text(json.dumps(dict(size=N,file=binary.name,bounds=np.stack((LO[:2],HI[:2])).tolist(),z=TOP)))
-        np.savez_compressed(d/f'round_{n:06d}.npz',mask=LAST['mask'],shadow=LAST['shadow'],exposed=~LAST['occupied'],
-                            bounds=np.stack((LO[:2],HI[:2])),z=TOP)
         return obs,info
     original.observe=observe
     probe_initial.observe=observe
