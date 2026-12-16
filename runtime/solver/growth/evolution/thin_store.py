@@ -16,7 +16,8 @@ def install_observation_output(original,out,info):
     complete_observe._publish=publish
     def order(points,centres,axes):
         delta=np.asarray(centres-points,np.float64)
-        directions=cp.asarray(axes)
+        directions=getattr(complete_observe,'session_axes',None)
+        if directions is None:directions=cp.asarray(axes)
         result=np.empty((len(delta),len(axes)),np.int32)
         for start in range(0,len(delta),2048):
             end=min(len(delta),start+2048)

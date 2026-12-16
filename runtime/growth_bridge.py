@@ -27,6 +27,9 @@ def run(ctx,seed,observer):
             ctx.audit['initial_counts']=counts(self.obs)
     def install(self,client):
         import solid_backend
+        if hasattr(ctx,"palette"):
+            import complete_observe,cupy
+            complete_observe.session_axes=cupy.from_dlpack(ctx.palette)
         ctx.rays.attach(solid_backend)
         start_install(self,client)
         self.solver.dump=lambda *args,**kw:None
@@ -35,6 +38,7 @@ def run(ctx,seed,observer):
     def load(self):
         with clock.segment('seed_build_s'):
             start_load(self)
+        self.profile_stage=clock.stage
         from tool_geometry import ToolGeometry
         axes=ToolGeometry().directions
         assert len(axes)==cfg.axes and self.cfg['direction_binary_sha256']==cfg.direction_sha256
@@ -46,23 +50,44 @@ def run(ctx,seed,observer):
         if hasattr(observer,'attach_trace'):
             with clock.segment('io_and_debug_s'):
                 observer.attach_trace(self)
-        print('G0 counts',self.history[-1]['counts'],flush=True)
+        import complete_observe
+        from functools import wraps
+        def timed(obj,key,label):
+            fn=getattr(obj,key)
+            @wraps(fn)
+            def call(*a,**kw):
+                with clock.stage(label):
+                    return fn(*a,**kw)
+            setattr(obj,key,call)
+        timed(self,'observe','T_collision_optix')
+        timed(complete_observe,'extract_C','T_meshing')
+        timed(complete_observe,'sample_mesh','T_meshing')
+        timed(self.solver.LocalJetCache,'geometry','T_meshing')
+        timed(self.solver,'close_proposal','T_closing')
+        # Exactly two calls per round, each a full fVDB surface extraction.
+        untimed=ctx.worker.extract
+        timed(ctx.worker,'extract','T_meshing')
+        ctx.uninstrumented_extract=untimed
+        if getattr(ctx,'warming',False):
+            # Exercise the normal growth operator even for a fully accessible toy.
+            self.args.limit=1
+            self.end=1
+            if self.model_clear():
+                self.grow()
+
     def grow(self,*args,**kwargs):
         guard()
         if hasattr(observer,'begin_round'):
             with clock.segment('io_and_debug_s'):
                 observer.begin_round(self.round+1)
-        excluded=clock.times['io_and_debug_s']
-        with clock.segment('growth_total_s'):
-            start=clock.stamp()
+        with clock.wall():
             start_grow(self,*args,**kwargs)
-            elapsed=clock.stamp()-start-(clock.times['io_and_debug_s']-excluded)
-        clock.rounds.append(elapsed)
+        elapsed=clock.rounds[-1]
         entry=self.history[-1]
         entry['seconds']=elapsed
         if ctx.check_rounds is not None and self.round>=ctx.check_rounds:
             self.end=self.round
-        print('G',self.round,'bad',entry['counts']['model_bad'],'s',round(elapsed,3),flush=True)
+        if getattr(ctx,'warming',False):self.end=self.round
         if observer.debug:
             with clock.segment('io_and_debug_s'):
                 observer.frame(self.round,self.mesh,entry)
@@ -75,22 +100,23 @@ def run(ctx,seed,observer):
     sys.argv=[str(entry),'plane','--model',ctx.model,'--gpu',str(ctx.device),'--closing-gpu',str(ctx.device),
               '--source-work',str(seed.parent),'--limit',str(cfg.growth_limit),'--fresh']
     try:
-        with clock.segment('session_cold_startup_s'):
-            runpy.run_path(str(entry),run_name='__main__')
+        runpy.run_path(str(entry),run_name='__main__')
     finally:
         sys.argv=old
         cg_native.closing_worker=None
+        if hasattr(ctx,"uninstrumented_extract"):
+            ctx.worker.extract=ctx.uninstrumented_extract
     s=ctx.session
     ctx.history=s.history
     ctx.audit.update(growth_rounds=s.round,worker_requests=ctx.worker.requests,worker_memory=ctx.worker.residency,
-                     optix_pipeline_builds=ctx.rays.builds,geometry_refreshes=ctx.rays.refreshes,
+                     optix_pipeline_builds=ctx.rays.builds,geometry_refreshes=ctx.rays.refreshes-getattr(ctx,'initial_refreshes',0),
                      closing_cap_mm=getattr(ctx.worker,'cap_mm',None))
     if s.round!=len(clock.rounds) or ctx.worker.requests!=s.round:
         raise RuntimeError('growth accounting mismatch')
     if ctx.check_rounds is not None:
         return s.history[-1]
     # Only the terminal handoff needs the release codec. No .ply/view history is emitted.
-    with clock.segment('io_and_debug_s'):
+    with clock.stage('T_step0'):
         r=s.history[-1]
         row=dict(round=s.round,unreachable=int(s.obs['unreachable_mask'].sum()),unknown=int(s.obs['uncertain_mask'].sum()))
         meta=dict(config=s.cfg,rows=[row],observation_report=r)

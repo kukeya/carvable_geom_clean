@@ -20,5 +20,4 @@ def search(scene,p,q,order,*,collect=True,block=8):
                 i=int(expanded[j]);witnesses.append(dict(source_index=i,rank=rank+j%width,choice=int(choices[j]),point=p[i].tolist(),q=q[i].tolist(),axis=scene.axes[choices[j]].tolist(),status=1,old_clear=True,face=int(result['face'][j]),component=int(result['component'][j]),witness=result['witness'][j].tolist(),depth_model=float(result['depth'][j])))
         if rank%48==0 or end==401:
             row=dict(rank=rank,remaining=int((best<0).sum()),seconds=time.perf_counter()-t);history.append(row)
-            print(json.dumps(row),flush=True)
     return dict(best=best,unknown=(best<0)&unknown,tested=tested,witnesses=witnesses,history=history,seconds=time.perf_counter()-t,missed=rejected_missed)

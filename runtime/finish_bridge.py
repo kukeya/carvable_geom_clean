@@ -13,16 +13,10 @@ def execute(ctx,checkpoint,accept,observer):
     from fogas_trilinear_finish_clean import pipeline, verification, delivery
     from fogas_trilinear_finish_clean.reconstruction import FastFieldContext
     import cupy as cp
-    ctx.rays.close()
-    ctx.worker.close()
-    ctx.session=None
-    gc.collect()
-    cp.get_default_memory_pool().free_all_blocks()
     out=ctx.root/'platform'
-    print('Preparing Step-0',flush=True)
-    prepare(ctx.model,checkpoint,out,ctx.source/'normalized.off')
+    with ctx.profile.stage('T_step0'):
+        prepare(ctx.model,checkpoint,out,ctx.source/'normalized.off')
     ctx.platform=out
-    print('Step-0 complete',flush=True)
     real_verify=verification.verify
     invariants=verification.terminal_invariants
     export=delivery.export
@@ -38,13 +32,13 @@ def execute(ctx,checkpoint,accept,observer):
     verification.terminal_invariants=lambda *a,**kw:accept(invariants,*a,**kw)
     delivery.export=capture
     try:
-        with ctx.profile.segment('session_cold_startup_s'):
-            scratch=ctx.root/'finish_worker'
-            scratch.mkdir()
-            worker=FastFieldContext(scratch,python=sys.executable)
-            ctx.audit['v6_python']=sys.executable
-        with worker,physical_fields(ctx.config):
-            result=pipeline.run(out/'manifest.json',ctx.model,ctx.root/'output'/'terminal',worker=worker)
+        if not hasattr(ctx,'v6_worker'):
+            with ctx.profile.stage('session_cold_startup_s'):
+                scratch=ctx.root/'finish_worker'
+                ctx.v6_worker=ctx.stack.enter_context(FastFieldContext(scratch,python=sys.executable))
+                ctx.audit['v6_python']=sys.executable
+        with physical_fields(ctx.config):
+            result=pipeline.run(out/'manifest.json',ctx.model,ctx.root/'output'/'terminal',worker=ctx.v6_worker)
         if result['tolerance_mm']!=ctx.config.tolerance_mm:raise ValueError('unexpected tolerance')
         return result
     finally:

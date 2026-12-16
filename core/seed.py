@@ -1,3 +1,3 @@
 def seed(context, mesh):
-    with context.profile.segment('seed_build_s'):
+    with context.profile.stage('T_init'):
         return context.initialize_geometry(mesh)

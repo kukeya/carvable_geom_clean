@@ -231,44 +231,51 @@ class Session:
         oracle.cache.complete()
         return new, oracle, derive_phi(oracle.cache.values,self.state.Rclose,self.floor_z,H)
 
+    @staticmethod
+    def profile_stage(name):
+        from contextlib import nullcontext
+        return nullcontext()
+
     def grow(self, ordinary=None, patch=None):
         from base_domain import LAST
         from finish_with_base_field import extend_basal_field
         tick = time.perf_counter()
         self.status('GROWTH')
         cfg=self.cfg
-        control=np.minimum(self.phi,self.initial)
-        field=self.solver.GridState(control,[-1]*3,[1]*3)
-        ids=np.flatnonzero(self.obs['confirmed_unreachable_mask'] if ordinary is None else ordinary)
-        if len(ids):
-            known=np.flatnonzero(~self.obs['uncertain_mask'])
-            load=dict(points=self.obs['points'][known],normals=self.obs['normals'][known],
-                      unreachable_mask=np.isin(known, ids))
-            policy=self.solver.KernelPolicy(**{k:cfg['kernel_policy'][k] for k in ['ell','theta_g','g_max']})
-            graph=self.solver.get_surface_graph(field)
-            kernels,build=self.solver.build_kernels(field,self.solver.LocalJetCache(field),
-                                 self.obs['points'][ids],cfg['kernel_policy']['d_task'],policy)
-            if len(kernels)!=len(ids) or build.get('requires_candidate_rejection'):
-                raise RuntimeError('Growth sources could not all be represented')
-            pressure,_=self.memory.refresh(field,graph,load,kernels,np.searchsorted(known,ids),cfg['observation_radius_cells']*H)
-            kernels,_=self.solver.compensate(kernels,graph,pressure,policy)
-            velocity,_=self.solver.extend_velocity(field,kernels,alpha=cfg['alpha'],total_time=cfg['macro_time'])
-        else:
-            velocity=np.zeros_like(self.phi)
-        proposal,energy,_=self.solver.step(control,self.initial,velocity,cfg,h=H,memory=self.memory,guard=self.floor)
-        raw=(self.phi+(proposal-control)).astype(np.float32)
-        grounded=patch is not None and bool(np.any(patch))
-        if grounded:
-            levels=-1+np.arange(256)*H
-            k=int(np.searchsorted(levels,self.top+H,'right')-1)
-            raw=extend_basal_field(raw, levels, k, self.top-H)
+        with self.profile_stage('T_growth_kernel'):
+            control=np.minimum(self.phi,self.initial)
+            field=self.solver.GridState(control,[-1]*3,[1]*3)
+            ids=np.flatnonzero(self.obs['confirmed_unreachable_mask'] if ordinary is None else ordinary)
+            if len(ids):
+                known=np.flatnonzero(~self.obs['uncertain_mask'])
+                load=dict(points=self.obs['points'][known],normals=self.obs['normals'][known],
+                          unreachable_mask=np.isin(known, ids))
+                policy=self.solver.KernelPolicy(**{k:cfg['kernel_policy'][k] for k in ['ell','theta_g','g_max']})
+                graph=self.solver.get_surface_graph(field)
+                kernels,build=self.solver.build_kernels(field,self.solver.LocalJetCache(field),
+                                     self.obs['points'][ids],cfg['kernel_policy']['d_task'],policy)
+                if len(kernels)!=len(ids) or build.get('requires_candidate_rejection'):
+                    raise RuntimeError('Growth sources could not all be represented')
+                pressure,_=self.memory.refresh(field,graph,load,kernels,np.searchsorted(known,ids),cfg['observation_radius_cells']*H)
+                kernels,_=self.solver.compensate(kernels,graph,pressure,policy)
+                velocity,_=self.solver.extend_velocity(field,kernels,alpha=cfg['alpha'],total_time=cfg['macro_time'])
+            else:
+                velocity=np.zeros_like(self.phi)
+            proposal,energy,_=self.solver.step(control,self.initial,velocity,cfg,h=H,memory=self.memory,guard=self.floor)
+            raw=(self.phi+(proposal-control)).astype(np.float32)
+            grounded=patch is not None and bool(np.any(patch))
+            if grounded:
+                levels=-1+np.arange(256)*H
+                k=int(np.searchsorted(levels,self.top+H,'right')-1)
+                raw=extend_basal_field(raw, levels, k, self.top-H)
         new, oracle, phi, close = self.solver.close_proposal(self.phi,raw,self.oracle,self.work/f'closing_{self.event+1:06d}')
         if grounded:
             R=self.state.Rclose
             k=int(np.searchsorted(levels,self.top+R+H))
             new,oracle,phi=self.rebuild_D(extend_basal_field(oracle.cache.values, levels,k,self.top-2*R))
-        self.solver.closing_transfer(self.memory,self.oracle,oracle,self.phi,raw,phi)
-        self.memory.retire(phi)
+        with self.profile_stage('T_growth_kernel'):
+            self.solver.closing_transfer(self.memory,self.oracle,oracle,self.phi,raw,phi)
+            self.memory.retire(phi)
         self.round+=1
         self.mesh,self.obs,report=self.observe(new,oracle)
         LAST['mesh']=self.mesh
