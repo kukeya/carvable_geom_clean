@@ -88,3 +88,26 @@ def test_nearest_order():
     got = _nearest_in_patch(points,v,np.ones(len(points),dtype=int),np.array([1]),
                              np.array([0,len(v)]),np.arange(len(v)))
     np.testing.assert_array_equal(got,ref)
+
+
+def test_band_lifetime(monkeypatch):
+    import weakref
+    monkeypatch.syspath_prepend(str(SOLVER/'engine/runtime'))
+    monkeypatch.syspath_prepend(str(SOLVER/'growth/evolution'))
+    from band_cache import BandCache, ExactNodalEnvelope
+
+    class Owner:
+        re = .1
+        guard = 1.e-12
+
+    def init(cache, owner):
+        cache.oracle = owner
+        cache.h = 2/255
+
+    owner = Owner()
+    with patch.object(ExactNodalEnvelope,'__init__',init):
+        owner.cache = BandCache(owner, .02)
+    ref = weakref.ref(owner.cache)
+    assert owner.cache.oracle.cache is owner.cache
+    del owner
+    assert ref() is None
