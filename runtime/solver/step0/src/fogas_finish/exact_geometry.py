@@ -233,20 +233,71 @@ def _violation_counts(phi, labels, tolerance):
     }
 
 
-def _guard_balls(centres, cfg):
-    import trimesh
+def _guard_balls(centres, cfg, *, stats=None):
+    """Mesh one union on a sparse world lattice, without one mesh per ball.
 
-    unit = trimesh.creation.icosphere(subdivisions=3, radius=1.)
-    tri = unit.vertices[unit.faces]
-    cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    inradius = np.min(np.einsum("ij,ij->i", cross, tri[:, 0]) / np.linalg.norm(cross, axis=1))
-    radius = cfg.R + cfg.delta_material
-    if inradius * radius < cfg.R + cfg.delta_material / 2:
-        radius = np.nextafter((cfg.R + cfg.delta_material / 2) / inradius, np.inf)
-    centers = np.unique(centres, axis=0)
-    offsets = len(unit.vertices) * np.arange(len(centers), dtype=np.int64)
-    return ((centers[:, None, :] + radius * unit.vertices).reshape(-1, 3),
-            (unit.faces[None, :, :] + offsets[:, None, None]).reshape(-1, 3))
+    In a cube of side h a convex combination of its corners has summed
+    coordinate variance <= 3*h*h/4. At an interpolated zero the weighted
+    distances to *each* centre are >= r', hence every point of a facet is
+    at least sqrt(r'^2 - 3*h*h/4) from that centre. Independently verify the
+    actual rounded mesh and the sign at every centre before using it.
+    """
+    centres = np.unique(np.asarray(centres, dtype=np.float64).reshape(-1, 3), axis=0)
+    if not len(centres):
+        return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64)
+    if not np.isfinite(centres).all():
+        raise ValueError("Nonfinite guard centre")
+
+    import fvdb
+    import torch
+    from carvable_geom_clean.runtime.meshing import deterministic_marching_cubes
+    from .d_boolean import audit_mesh
+
+    r = cfg.R + cfg.delta_material
+    pad = 0.0048
+    outer = r + pad
+    # Only the auxiliary guard lattice uses this pitch. No change to V6.
+    h = min(0.110, np.sqrt((outer * outer - r * r) / 0.8))
+    extent = int(np.ceil(outer / h)) + 2
+    device = torch.device('cuda', torch.cuda.current_device())
+    c = torch.as_tensor(centres, device=device)
+    axis = torch.arange(-extent, extent + 1, dtype=torch.int32, device=device)
+    offsets = torch.cartesian_prod(axis, axis, axis)
+    # Include all eight corners of each potentially sign-changing cell.
+    offsets = offsets[offsets.double().norm(dim=1) <= outer/h + 1.5*np.sqrt(3.)]
+    origin = torch.round(c / h).int()
+    batch = max(1, 1_000_000 // len(offsets))
+    # Compress coincident voxels. Reduce squared distances before the sqrt.
+    keys = torch.cat([(part[:, None] + offsets).reshape(-1, 3)
+                      for part in origin.split(batch)])
+    grid = fvdb.Grid.from_ijk(keys, voxel_size=1., origin=0.)
+    values = torch.full((grid.num_voxels,), float('inf'), device=device, dtype=torch.float64)
+    for i in range(0, len(c), batch):
+        k = keys[i*len(offsets):(i+batch)*len(offsets)]
+        xyz = k.reshape(-1, len(offsets), 3).double() * h
+        sq = (xyz - c[i:i+batch, None]).square().sum(-1)
+        values.scatter_reduce_(0, grid.ijk_to_index(k).long().reshape(-1),
+                               sq.flatten(), reduce='amin')
+    del keys
+    phi = (values.sqrt() - outer) / h
+    # Avoid the fVDB endpoint snap at lattice coincidences. The sign is
+    # preserved and the perturbation is below 0.003 micrometres at the largest pitch.
+    phi = torch.where(phi < 0, phi.clamp_max(-2.e-5), phi.clamp_min(2.e-5))
+    vertices, faces, _ = deterministic_marching_cubes(grid, grid.ijk, phi.float())
+    v = (vertices * h).cpu().numpy()
+    f = faces.cpu().numpy().astype(np.int64)
+    tri = v[f]
+    if np.einsum('ij,ij->', tri[:, 0], np.cross(tri[:, 1], tri[:, 2])) < 0:
+        f = f[:, ::-1].copy()
+    topology = audit_mesh(v, f)
+    signed = igl.signed_distance(centres, v, f, igl.SIGNED_DISTANCE_TYPE_PSEUDONORMAL)[0]
+    margin = float(np.min(-signed) - r)
+    if not np.isfinite(margin) or margin <= 0:
+        raise ValueError(f"Guard containment failed, minimum clearance {margin} mm")
+    if stats is not None:
+        stats.update(pitch_mm=float(h), padding_mm=pad, min_clearance_mm=margin,
+                     active_nodes=int(grid.num_voxels), topology=topology)
+    return v, f
 
 
 def ensure_input_containment(V_D, F_D, V_A, F_A, z_m, cfg, *,
@@ -352,8 +403,8 @@ def _complete_floor_report(report, vertices, faces, roi):
 
 
 def prepare_machining_D(V_D, F_D, V_A, F_A, z_m, cfg, *, diagnostic_dir=None,
-                        query_device=None, return_query=False):
-    """Evaluate the guards and slab in one exact union with full postcheck.
+                        query_device=None, return_query=False, boolean_backend="manifold"):
+    """Combine the guard shell and slab with full postchecks.
 
     Slab bounds use the coordinate extremes of the old D and guard operand.
     These are exactly the axis-aligned bounds of their union, so the slab
@@ -373,9 +424,10 @@ def prepare_machining_D(V_D, F_D, V_A, F_A, z_m, cfg, *, diagnostic_dir=None,
     guard_v = np.empty((0, 3), dtype=np.float64)
     guard_f = np.empty((0, 3), dtype=np.int64)
     guard_count = 0
+    guard_report = {}
     if mask.any():
         guard_points = np.unique(points[mask], axis=0)
-        guard_v, guard_f = _guard_balls(guard_points, cfg)
+        guard_v, guard_f = _guard_balls(guard_points, cfg, stats=guard_report)
         guard_bbox = np.vstack((guard_v.min(axis=0), guard_v.max(axis=0)))
         extent = np.vstack((extent, guard_bbox))
         guard_count = len(guard_points)
@@ -388,8 +440,10 @@ def prepare_machining_D(V_D, F_D, V_A, F_A, z_m, cfg, *, diagnostic_dir=None,
     timing["floor_operand_seconds"] = perf_counter() - tick
 
     tick = perf_counter()
-    v, f, roi = boolean_union_D(V_D, F_D, add_v, add_f, additions_overlap=bool(guard_count),
-                                diagnostic_dir=diagnostic_dir)
+    v, f, roi, audit = boolean_union_D(
+        V_D, F_D, add_v, add_f, additions_overlap=bool(guard_count),
+        diagnostic_dir=diagnostic_dir, return_report=True, backend=boolean_backend,
+        guard_shape=(len(guard_v), len(guard_f)))
     timing["combined_boolean_seconds"] = perf_counter() - tick
 
     tick = perf_counter()
@@ -410,10 +464,14 @@ def prepare_machining_D(V_D, F_D, V_A, F_A, z_m, cfg, *, diagnostic_dir=None,
         "sample_count": len(points), "before": before, "after": after,
         "before_acceptance_threshold": before_acceptance,
         "guard_ball_count": guard_count,
+        "after_acceptance_threshold": _violation_counts(phi_after, labels, 1e-6),
+        "guards": dict(guard_report, faces=len(guard_f), original_faces=1280*guard_count),
+        "boolean_audit": audit,
+        "preparation_times": timing,
         "guard_operand_bbox_mm": guard_bbox.tolist() if guard_bbox is not None else None,
         "roi_bbox_mm": roi.tolist() if roi is not None else None,
         "roi_includes_floor": True,
-        "after_geometry": "exact D union of all material guards and machining slab",
+        "after_geometry": "D union with enclosing guard shell and machining slab",
         "post_union_reference_rechecks": int(reference.sum()) if query_device is not None else 0,
     }
     floor = _complete_floor_report(floor, v, f, roi)
