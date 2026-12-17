@@ -9,6 +9,7 @@ import time
 import numpy as np
 import trimesh
 
+from plane_projection import PlaneProjection, project
 from plane_geometry import CASE,ROOT,OUT,INFO,TOP,LO,HI,N,DX,H,PLANE_TOL,contains,shadow_domain
 
 LAST={}
@@ -34,14 +35,16 @@ def sample(mesh,count,seed,min_z,*,radius=1/30,**kwargs):
     points,faces,report=sampler_fast.sample_mesh(mesh,body_count,seed,TOP+PLANE_TOL,radius=radius,**kwargs)
     cells=np.column_stack(np.nonzero(mask))
     rng=np.random.default_rng(seed+17)
+    LAST['projection'] = PlaneProjection(mesh)
     base=[];base_faces=[];left=plane_count
     while left:
         choice=cells[rng.integers(0,len(cells),max(256,left*2))]
         xy=LO[:2]+(choice+rng.random(choice.shape))*DX
         p=np.c_[xy,np.full(len(xy),TOP)]
-        distance,face,_=igl.point_mesh_squared_distance(np.ascontiguousarray(p),mesh.vertices,mesh.faces)
+        distance,face,feet=igl.point_mesh_squared_distance(np.ascontiguousarray(p),mesh.vertices,mesh.faces)
         # Reject points inside the current footprint, including pixel-boundary discrepancies.
         keep=np.flatnonzero(distance>PLANE_TOL**2)[:left]
+        LAST['projection'].remember(p[keep], face[keep], feet[keep])
         base.append(p[keep]);base_faces.append(face[keep]);left-=len(keep)
     if plane_count:
         points=np.vstack((points,np.concatenate(base)))
@@ -101,8 +104,7 @@ def install(original,report):
         # The plane contacts remain the observed samples, with their own poses and statuses.
         seeds=obs['points'].copy()
         if len(selected):
-            _,_,seeds[selected]=igl.point_mesh_squared_distance(np.ascontiguousarray(obs['points'][selected]),
-                                                               LAST['mesh'].vertices,LAST['mesh'].faces)
+            _,seeds[selected]=project(LAST,obs['points'][selected])
         obs['growth_source_points']=seeds
         info.update(unreachable=int(obs['unreachable_mask'].sum()),confirmed_unreachable=int(obs['confirmed_unreachable_mask'].sum()),
                     model_bad=int((obs['unreachable_mask']&~mask).sum()),base_bad=int((obs['unreachable_mask']&mask).sum()),
@@ -119,7 +121,7 @@ def install(original,report):
         request=np.asarray(requests).copy()
         plane=abs(request[:,2]-TOP)<1.e-9
         if plane.any():
-            _,_,foot=igl.point_mesh_squared_distance(np.ascontiguousarray(request[plane]),LAST['mesh'].vertices,LAST['mesh'].faces)
+            _,foot=project(LAST,request[plane])
             request[plane]=foot
         return build(state,cache,request,*args,**kwargs)
     original.build_kernels=kernels
@@ -131,7 +133,7 @@ def install(original,report):
         p=observation['points'].copy()
         plane=abs(p[:,2]-TOP)<1.e-9
         if plane.any():
-            _,faces,foot=igl.point_mesh_squared_distance(np.ascontiguousarray(p[plane]),LAST['mesh'].vertices,LAST['mesh'].faces)
+            faces,foot=project(LAST,p[plane])
             p[plane]=foot
             normals=observation['normals'].copy()
             normals[plane]=LAST['mesh'].face_normals[faces]

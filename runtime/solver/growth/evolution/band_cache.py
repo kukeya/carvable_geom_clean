@@ -5,13 +5,17 @@ values must NEVER be treated as globally exact signed-distance samples.
 """
 import cg_native as _cg
 import time
+import weakref
 from pathlib import Path
 import numpy as np,cupy as cp
 from implicit_collision import ExactNodalEnvelope
 HERE=Path(__file__).resolve().parent;ROOT=Path(__file__).resolve().parents[2];RUNTIME=ROOT/'engine/runtime'
 class BandCache(ExactNodalEnvelope):
     def __init__(self,oracle,memory_band):
-        super().__init__(oracle);self.cap=oracle.re+float(memory_band)+np.sqrt(3)*self.h+64*oracle.guard;self.certificate={}
+        # The oracle owns this cache. A strong back-reference would pin both
+        # the BVH and the dense CUDA band until a cyclic GC pass.
+        super().__init__(weakref.proxy(oracle))
+        self.cap=oracle.re+float(memory_band)+np.sqrt(3)*self.h+64*oracle.guard;self.certificate={}
     def complete(self,**kwargs):
         if np.isfinite(self.values).all():return self.values
         names=['seed_face_grid','bounded_distance_grid','init_sign_grid','propagate_sign_grid'];kernels={n:_cg.kernel('band_cache', n)for n in names};tick=time.perf_counter()

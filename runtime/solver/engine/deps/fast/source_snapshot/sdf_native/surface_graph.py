@@ -135,6 +135,29 @@ def _support_walk(points, indptr, neighbors, seed, limit):
     return nodes, values
 
 
+@njit(cache=True, fastmath=False)
+def _nearest_in_patch(points, vertices, patches, keys, offsets, nodes):
+    """Keep the first (lowest ID) node on exact ties, like argmin."""
+    result = np.full(len(points), -1, dtype=np.int64)
+    for i in range(len(points)):
+        patch = patches[i]
+        if patch < 0:
+            continue
+        pos = np.searchsorted(keys, patch)
+        if pos >= len(keys) or keys[pos] != patch:
+            raise ValueError("missing surface patch")
+        best = np.inf
+        for j in range(offsets[pos], offsets[pos+1]):
+            node = nodes[j]
+            x = points[i, 0] - vertices[node, 0]
+            y = points[i, 1] - vertices[node, 1]
+            z = points[i, 2] - vertices[node, 2]
+            d = (x*x + y*y) + z*z
+            if result[i] == -1 or d < best:
+                best, result[i] = d, node
+    return result
+
+
 @dataclass
 class SurfaceGraph:
     state_identity: int
@@ -152,22 +175,29 @@ class SurfaceGraph:
     diagnostics: dict
     state: object
     source_node_ids: object = None
-    patch_nodes: object = None
+    _patch_csr: object = None
 
-    def _make_patch_nodes(self):
-        if self.patch_nodes is None:
-            self.patch_nodes = {}
-            for node in range(len(self.points)):
-                start = self.node_patch_offsets[node]
-                stop = self.node_patch_offsets[node+1]
-                for patch in self.node_patch_ids[start:stop]:
-                    self.patch_nodes.setdefault(int(patch), []).append(node)
-            self.patch_nodes = {patch: np.unique(nodes).astype(np.int64)
-                                for patch, nodes in self.patch_nodes.items()}
+    def patch_csr(self):
+        """Transpose the incidence list once per immutable graph snapshot."""
+        if self._patch_csr is None:
+            patches = self.node_patch_ids
+            ids = np.repeat(np.arange(len(self.points), dtype=np.int64),
+                            np.diff(self.node_patch_offsets))
+            order = np.argsort(patches, kind="stable")
+            p, n = patches[order], ids[order]
+            if len(p):
+                keep = np.r_[True, (p[1:] != p[:-1]) | (n[1:] != n[:-1])]
+                p, n = p[keep], n[keep]
+            keys, starts = np.unique(p, return_index=True)
+            self._patch_csr = (keys, np.r_[starts, len(n)], n)
+        return self._patch_csr
 
     def patch_node_ids(self, patch):
-        self._make_patch_nodes()
-        return self.patch_nodes.get(int(patch), np.empty(0, dtype=np.int64))
+        keys, offsets, nodes = self.patch_csr()
+        i = np.searchsorted(keys, patch)
+        if i == len(keys) or keys[i] != patch:
+            return nodes[:0]
+        return nodes[offsets[i]:offsets[i+1]]
 
     @staticmethod
     def _groups(patches):
@@ -181,15 +211,7 @@ class SurfaceGraph:
     def surface_node_ids(self, points):
         points = np.asarray(points, dtype=float).reshape(-1, 3)
         patches = self.locate_patches(points)
-        self._make_patch_nodes()
-        ids = np.full(len(points), -1, dtype=np.int64)
-        for patch, rows in self._groups(patches):
-            if patch < 0:
-                continue
-            nodes = self.patch_node_ids(patch)
-            distance = np.sum((points[rows, None]-self.points[nodes])**2, axis=2)
-            ids[rows] = nodes[np.argmin(distance, axis=1)]
-        return ids
+        return _nearest_in_patch(points, self.points, patches, *self.patch_csr())
 
     def interpolate(self, values, points):
         """Convex local interpolation of one field on the same sampled patch.
@@ -206,7 +228,6 @@ class SurfaceGraph:
         patches = self.locate_patches(points)
         if np.any(patches < 0):
             raise RuntimeError("zero-surface query has no local sampled cell patch")
-        self._make_patch_nodes()
         result = np.empty(len(points), dtype=float)
         for patch, rows in self._groups(patches):
             nodes = self.patch_node_ids(patch)
@@ -234,7 +255,7 @@ class SurfaceGraph:
         patches = self.locate_patches(centres)
         if np.any(patches < 0):
             raise RuntimeError("one or more source roots lack a sampled cell patch")
-        self._make_patch_nodes()
+        self.patch_csr()  # freeze original incidence before appending sources
         initial = len(self.points)
         ids = np.arange(initial, initial+len(centres), dtype=np.int64)
         self.points = np.vstack((self.points, centres))
@@ -246,13 +267,11 @@ class SurfaceGraph:
         for patch, rows in self._groups(patches):
             original = self.patch_node_ids(patch)
             new = ids[rows]
-            nodes = np.r_[original, new]
             for local, node in enumerate(new):
                 # All same-cellpatch chords, including other virtual sources,
                 # are present; nearby sources do not need a detour via a corner.
                 targets = np.r_[original, new[:local]]
                 links.extend((node, target) for target in targets)
-            self.patch_nodes[int(patch)] = nodes
         raw = self.adjacency.tocoo()
         if links:
             links = np.asarray(links, dtype=np.int64)
@@ -268,6 +287,7 @@ class SurfaceGraph:
         self.node_patch_ids = np.r_[self.node_patch_ids, patches]
         self.node_patch_offsets = np.r_[self.node_patch_offsets,
                                         self.node_patch_offsets[-1]+np.arange(1, len(centres)+1)]
+        self._patch_csr = None  # includes virtual sources on the next lookup
         self.source_node_ids = ids
         self.tree = cKDTree(self.points)
         self.diagnostics.update(virtual_source_nodes=len(centres), node_count_with_sources=len(self.points),
