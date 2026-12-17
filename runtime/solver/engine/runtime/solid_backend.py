@@ -54,6 +54,8 @@ class SolidScene:
 
 
 class HybridScene:
+    broad_limit = 32768
+
     def __init__(self, vertices, faces):
         t=time.perf_counter(); self.solid=SolidScene(vertices,faces)
         tool=ToolGeometry(); self.axes,self.offsets=tool.axes_offsets()
@@ -66,19 +68,29 @@ class HybridScene:
 
     def query(self, centres, choices):
         t=time.perf_counter();q=np.ascontiguousarray(centres,np.float64);c=np.asarray(choices,np.int32)
-        start=time.perf_counter();sparse=self.optix.query(q,c);self.optix_seconds+=time.perf_counter()-start
-        records=sparse['records']; n=len(q)
+        n=len(q)
         result=dict(status=np.zeros(n,np.int32),face=np.full(n,-1,np.int32),component=np.full(n,-1,np.int32),
                     witness=np.zeros((n,3)),depth=np.zeros(n),node_visits=np.zeros(n,np.int32),triangle_tests=np.zeros(n,np.int32))
-        hits=np.flatnonzero(~sparse['direction_clear'])
-        # A float32 ray hit is only an accelerator. Validate the actual triangle
-        # against float64 solid geometry before it can reject a placement.
-        if len(hits):
-            start=time.perf_counter()
-            verified=self.solid.query(q[hits],self.axes[c[hits]],records['primitive'][hits])
-            self.verify_seconds+=time.perf_counter()-start
-            for k in result: result[k][hits]=verified[k]
-            self.hit_verification_fail+=int((verified['status']!=1).sum())
+        sparse_clear = np.empty(n, dtype=bool)
+        for start in range(0, n, self.broad_limit):
+            chunk = slice(start, start + self.broad_limit)
+            tick = time.perf_counter()
+            sparse = self.optix.query(q[chunk], c[chunk])
+            self.optix_seconds += time.perf_counter() - tick
+            sparse_clear[chunk] = sparse['direction_clear']
+            local = np.flatnonzero(~sparse_clear[chunk])
+            if not len(local):
+                continue
+            hits = start + local
+            tick = time.perf_counter()
+            verified = self.solid.query(q[hits], self.axes[c[hits]],
+                                        sparse['records']['primitive'][local])
+            self.verify_seconds += time.perf_counter() - tick
+            for key in result:
+                result[key][hits] = verified[key]
+            self.hit_verification_fail += int((verified['status'] != 1).sum())
+        # Only a confirmed collision can bypass the complete FP64 test.
+        # Stable compaction across chunk boundaries retains the original order.
         active=np.flatnonzero(result['status']!=1)
         if len(active):
             start=time.perf_counter()
@@ -87,9 +99,9 @@ class HybridScene:
             self.profiles.append(dict(n=len(active),seconds=time.perf_counter()-start,nodes=int(full['node_visits'].sum()),max_nodes=int(full['node_visits'].max()),triangles=int(full['triangle_tests'].sum()),max_triangles=int(full['triangle_tests'].max())))
             for k in result: result[k][active]=full[k]
             self.full_queries+=len(active)
-            self.ray_pass_full_fail+=int(((full['status']==1)&sparse['direction_clear'][active]).sum())
+            self.ray_pass_full_fail+=int(((full['status']==1)&sparse_clear[active]).sum())
         result['clear']=result['status']==0;result['unknown']=result['status']==2
-        result['sparse_clear']=sparse['direction_clear']
+        result['sparse_clear']=sparse_clear
         self.calls+=1;self.wall_seconds+=time.perf_counter()-t
         return result
 

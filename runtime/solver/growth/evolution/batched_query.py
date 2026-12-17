@@ -1,18 +1,11 @@
-import numpy as np
+"""Bound OptiX and direct triangle tests, never split the BVH survivors."""
 
 
-def batched_scene(base, limit=1024):
+def batched_scene(base, limit=32768):
+    if limit < 1:
+        raise ValueError("positive broad-phase batch size required")
+
     class BoundedScene(base):
-        def query(self, centers, indices):
-            if len(centers)<=limit:
-                return super().query(centers,indices)
-            answer={}
-            for start in range(0,len(centers),limit):
-                end=min(len(centers),start+limit)
-                partial=super().query(centers[start:end],indices[start:end])
-                if not answer:
-                    answer={key:np.empty((len(centers),)+value.shape[1:],dtype=value.dtype) for key,value in partial.items()}
-                for key,value in partial.items():
-                    answer[key][start:end]=value
-            return answer
+        broad_limit = limit
+
     return BoundedScene

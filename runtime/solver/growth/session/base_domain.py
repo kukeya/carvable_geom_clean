@@ -80,7 +80,7 @@ def install(original,report):
             from clip_surface import clip_above
             v,f,_=clip_above(vertices,faces,TOP+PLANE_TOL)
             super().__init__(v,f)
-    complete_observe.HybridScene=batched_scene(Scene,2048)
+    complete_observe.HybridScene=batched_scene(Scene)
     from functools import partial
     detector=partial(complete_observe.observe,plate=True)
 
