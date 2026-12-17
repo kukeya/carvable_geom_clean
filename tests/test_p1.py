@@ -47,3 +47,44 @@ def test_trilinear_and_interface_order():
         native = evaluate()
         with patch.object(sg,'_BATCH',None):
             assert native == evaluate()
+
+
+def test_patch_incidence_and_append():
+    from sdf_native.state_geometry import GridState
+    from sdf_native.surface_graph import get_surface_graph
+    grid = np.indices((9,9,9))[0].astype(float)-3.5
+    state = GridState(grid,[-1]*3,[1]*3)
+    graph = get_surface_graph(state)
+    p = graph.points[::4]
+    for attached in (False,True):
+        if attached:
+            graph.attach_sources(p.copy())
+        expected = {}
+        for i in range(len(graph.points)):
+            start,stop = graph.node_patch_offsets[i:i+2]
+            for patch in graph.node_patch_ids[start:stop]:
+                expected.setdefault(patch,set()).add(i)
+        keys,offsets,nodes = graph.patch_csr()
+        assert keys.tolist()==sorted(expected)
+        assert graph.patch_csr()[2] is nodes
+        for j,k in enumerate(keys):
+            assert nodes[offsets[j]:offsets[j+1]].tolist()==sorted(expected[k])
+        patches=graph.locate_patches(p)
+        ref=[]
+        for x,k in zip(p,patches):
+            ids=sorted(expected[k])
+            ref.append(ids[np.argmin(np.sum((x-graph.points[ids])**2,axis=1))])
+        np.testing.assert_array_equal(graph.surface_node_ids(p),ref)
+
+
+def test_nearest_order():
+    from sdf_native.surface_graph import _nearest_in_patch
+    rng = np.random.default_rng(37)
+    points = rng.normal(size=(500,3))
+    v = rng.normal(size=(31,3))
+    v[1] = v[0]
+    points[0]=v[0]
+    ref = ((points[:,None]-v)**2).sum(axis=2).argmin(axis=1)
+    got = _nearest_in_patch(points,v,np.ones(len(points),dtype=int),np.array([1]),
+                             np.array([0,len(v)]),np.arange(len(v)))
+    np.testing.assert_array_equal(got,ref)

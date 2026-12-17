@@ -22,12 +22,7 @@ def local_distances(points,patches,keys,offsets,nodes,vertices,root_ids,root_dis
 
 
 def prepare(graph):
-    cached=getattr(graph,'_local_scale_csr',None)
-    if cached is not None:return cached
-    graph._make_patch_nodes();keys=np.array(sorted(graph.patch_nodes),np.int64)
-    lengths=np.array([len(graph.patch_nodes[k]) for k in keys],np.int64)
-    offsets=np.r_[0,np.cumsum(lengths)];nodes=np.concatenate([graph.patch_nodes[k] for k in keys]).astype(np.int64)
-    graph._local_scale_csr=(keys,offsets,nodes);return graph._local_scale_csr
+    return graph.patch_csr()
 
 
 def install():
