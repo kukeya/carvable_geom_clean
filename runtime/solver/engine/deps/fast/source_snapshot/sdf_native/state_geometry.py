@@ -56,6 +56,30 @@ _VALUE_SAMPLER_COMPILED = (None if njit is None else
 
 
 
+def _sample_cells(phi, lower, fraction, spacing):
+    """One fixed-order sweep over each stencil, with no reassociation or FMA."""
+    values = np.zeros(len(lower), dtype=np.float64)
+    grad = np.zeros((len(lower), 3), dtype=np.float64)
+    for i in range(len(lower)):
+        x, y, z = lower[i]
+        u, v, w = fraction[i]
+        for a in range(2):
+            wx = u if a else 1.-u
+            for b in range(2):
+                wy = v if b else 1.-v
+                for c in range(2):
+                    wz = w if c else 1.-w
+                    raw = np.float64(phi[x+a, y+b, z+c])
+                    values[i] += raw * ((wx*wy)*wz)
+                    grad[i, 0] += (raw if a else -raw) * (wy*wz) / spacing[0]
+                    grad[i, 1] += (raw if b else -raw) * (wx*wz) / spacing[1]
+                    grad[i, 2] += (raw if c else -raw) * (wx*wy) / spacing[2]
+    return values, grad
+
+
+_BATCH = None if njit is None else njit(cache=True, fastmath=False)(_sample_cells)
+
+
 def _points_array(points):
     points = np.asarray(points, dtype=np.float64)
     if points.ndim == 1:
@@ -134,18 +158,21 @@ class GridState:
         """
         points = _points_array(points)
         lower, fraction, inside = self._cell_coordinates(points)
-        values = np.zeros(len(points), dtype=np.float64)
-        gradients = np.zeros((len(points), 3), dtype=np.float64)
-        for corner in itertools.product((0, 1), repeat=3):
-            offset = np.asarray(corner, dtype=np.int64)
-            indices = lower + offset
-            raw = self.phi[tuple(indices.T)].astype(np.float64)
-            weights = np.where(offset, fraction, 1.0 - fraction)
-            values += raw * np.prod(weights, axis=1)
-            for axis in range(3):
-                other = [j for j in range(3) if j != axis]
-                sign = 1.0 if corner[axis] else -1.0
-                gradients[:, axis] += raw * sign * np.prod(weights[:, other], axis=1) / self.spacing[axis]
+        if _BATCH is not None and self.phi.dtype in (np.float32, np.float64):
+            values, gradients = _BATCH(self.phi, lower, fraction, self.spacing)
+        else:
+            values = np.zeros(len(points), dtype=np.float64)
+            gradients = np.zeros((len(points), 3), dtype=np.float64)
+            for corner in itertools.product((0, 1), repeat=3):
+                offset = np.asarray(corner, dtype=np.int64)
+                indices = lower + offset
+                raw = self.phi[tuple(indices.T)].astype(np.float64)
+                weights = np.where(offset, fraction, 1.0 - fraction)
+                values += raw * np.prod(weights, axis=1)
+                for axis in range(3):
+                    other = [j for j in range(3) if j != axis]
+                    sign = 1.0 if corner[axis] else -1.0
+                    gradients[:, axis] += raw * sign * np.prod(weights[:, other], axis=1) / self.spacing[axis]
         values[~inside] = np.nan
         gradients[~inside] = np.nan
         return values, gradients
@@ -558,20 +585,23 @@ def _incident_cell_feasible_gradient_candidates(state, points, values):
                 choices.append([int(np.floor(coordinate[axis]))])
         candidates = []
         seen = set()
-        for cell in itertools.product(*choices):
-            lower = np.asarray(cell, dtype=np.int64)
-            # Evaluate the one-sided LIMIT at this SAME physical query.  Only
-            # roundoff at the interface is snapped for the polynomial weights.
-            fraction = coordinate-lower
-            fraction = np.where(interface, rounded-lower, fraction)
-            gradient = np.zeros(3)
-            for corner in offsets:
-                offset = np.asarray(corner)
-                raw = float(state.phi[tuple(lower+offset)])
-                weight = np.where(offset, fraction, 1-fraction)
-                for axis in range(3):
-                    others = [j for j in range(3) if j != axis]
-                    gradient[axis] += raw*(1 if corner[axis] else -1)*np.prod(weight[others])/state.spacing[axis]
+        # Keep the original incident order and exact limit at each interface.
+        cells = np.asarray(list(itertools.product(*choices)), dtype=np.int64).reshape(-1, 3)
+        fractions = np.where(interface, rounded-cells, coordinate-cells)
+        if (_BATCH is not None and state.phi.dtype in (np.float32, np.float64)
+                and np.all(cells >= 0) and np.all(cells+1 < state.shape)):
+            _, gradients = _BATCH(state.phi, cells, fractions, state.spacing)
+        else:
+            gradients = np.zeros((len(cells), 3))
+            for lower, fraction, gradient in zip(cells, fractions, gradients):
+                for corner in offsets:
+                    offset = np.asarray(corner)
+                    raw = float(state.phi[tuple(lower+offset)])
+                    weight = np.where(offset, fraction, 1-fraction)
+                    for axis in range(3):
+                        others = [j for j in range(3) if j != axis]
+                        gradient[axis] += raw*(1 if corner[axis] else -1)*np.prod(weight[others])/state.spacing[axis]
+        for lower, gradient in zip(cells, gradients):
             direction = -np.sign(values[row])*gradient
             for axis in np.flatnonzero(interface):
                 if (lower[axis] == int(rounded[axis]) and direction[axis] < 0

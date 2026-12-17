@@ -29,3 +29,21 @@ def test_plane_projection():
         state['mesh'] = SimpleNamespace(vertices=mesh.vertices+2,faces=mesh.faces)
         f, q = project(state,p)
         assert lib.call_count==2 and not np.array_equal(q,feet)
+
+
+def test_trilinear_and_interface_order():
+    from sdf_native import state_geometry as sg
+    rng = np.random.default_rng(423069)
+    for dtype in (np.float32,np.float64):
+        state = sg.GridState(rng.normal(size=(9,7,6)).astype(dtype),[-1,-2,-3],[1,2,3])
+        p = rng.uniform(state.min_bound,state.max_bound,(1000,3))
+        p[:100] = state.min_bound + rng.integers(0,state.shape,(100,3))*state.spacing
+        p[100:200,0] = 0
+        p[-2:,0] = [np.nan,3.]
+        def evaluate():
+            v,g = state.sample_with_gradient(p)
+            directions = sg._incident_cell_feasible_gradient_candidates(state,p[:200],v[:200])
+            return v.tobytes(),g.tobytes(),[np.asarray(ds).tobytes() for ds in directions]
+        native = evaluate()
+        with patch.object(sg,'_BATCH',None):
+            assert native == evaluate()
