@@ -22,7 +22,7 @@ def load(file, old=False):
     spec = importlib.util.spec_from_file_location(path.stem, path)
     mod = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, {'bootstrap': types.SimpleNamespace(HERE=ROOT),
-            'gpu_geometry': types.SimpleNamespace(_bvh=None),
+            'gpu_geometry': types.SimpleNamespace(_bvh=None, collision_boxes=None),
             'tool_geometry': types.SimpleNamespace(ToolGeometry=None),
             'optix_backend': types.SimpleNamespace(OptixScene=None),
             'cg_native': types.SimpleNamespace(), 'cupy': types.SimpleNamespace()}):

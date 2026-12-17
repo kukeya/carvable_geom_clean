@@ -63,3 +63,49 @@ __device__ int triangle_part(const double* tri,V q,V d,double z,double radius,
  *witness=add(q,best);*depth=penetration;return 1;
 }
 
+
+// The broad phase never supplies a contact or changes the FP64 physical guard.
+// Box centers are rounded once; half extents include the rounding displacement.
+struct Box32 { float3 center, half_size; };
+static_assert(sizeof(Box32)==6*sizeof(float),"expected packed center and half-size");
+struct Pose32 { float3 q, u; float r, l, h, pad; };
+struct Projection32 { float z, extent, rho, bound; };
+
+__device__ float3 narrow(V a) {
+ return make_float3((float)a.x,(float)a.y,(float)a.z);
+}
+__device__ Projection32 project_box(Box32 box, Pose32 p) {
+ float3 a=box.center, b=box.half_size, u=p.u;
+ float x=a.x-p.q.x,y=a.y-p.q.y,z=a.z-p.q.z;
+ float t=x*u.x+y*u.y+z*u.z;
+ float e=fabsf(u.x)*b.x+fabsf(u.y)*b.y+fabsf(u.z)*b.z;
+ // Behind both start planes. Neither caller needs radial data in this case.
+ if(t+e < -p.pad) return {t,e,0.f,0.f};
+ x-=u.x*t; y-=u.y*t; z-=u.z*t;
+ return {t,e,sqrtf(x*x+y*y+z*z),sqrtf(b.x*b.x+b.y*b.y+b.z*b.z)};
+}
+
+__device__ float outside32(Projection32 a,float start,float radius) {
+ float r=fmaxf(a.rho-radius,0.f), z=fmaxf(start-a.z,0.f);
+ return sqrtf(r*r+z*z);
+}
+
+// +1 discards, -1 descends, 0 repeats the original double sphere predicate.
+__device__ int node_filter(Box32 box,Pose32 p) {
+ Projection32 a=project_box(box,p);
+ if(a.z+a.extent < -p.pad) return 1;
+ float gap=fminf(outside32(a,0.f,p.r),outside32(a,p.l,p.h))-a.bound;
+ if(gap>p.pad) return 1;
+ return gap < -p.pad ? -1 : 0;
+}
+
+__device__ bool misses_part(Projection32 a,float start,float radius,float pad) {
+ // Preserve triangle_part's empty-clip uncertainty at the cap, even when
+ // the radial distance alone would certify geometric separation.
+ if(a.z+a.extent < start-pad) return true;
+ return a.z-a.extent > start+pad && a.rho > radius+a.bound+pad;
+}
+__device__ bool misses_triangle(Box32 box,Pose32 p) {
+ Projection32 a=project_box(box,p);
+ return misses_part(a,0.f,p.r,p.pad) && misses_part(a,p.l,p.h,p.pad);
+}

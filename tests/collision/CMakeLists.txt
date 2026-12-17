@@ -26,3 +26,15 @@ target_compile_definitions(collision_test PRIVATE CG_COLLISION_TEST_ONLY)
 target_include_directories(collision_test PRIVATE "${optix}" "${nvidia}/cuda_runtime/include" "${nvidia}/cuda_nvcc/include" "${site}/torch/include" "${site}/torch/include/torch/csrc/api/include")
 target_link_libraries(collision_test PRIVATE cuda "${nvidia}/cuda_runtime/lib/libcudart.so.12" dl "${site}/torch/lib/libtorch_cpu.so" "${site}/torch/lib/libc10.so")
 target_link_options(collision_test PRIVATE -Wl,-z,noexecstack)
+
+# Compare both CUDA source bodies on CPU, without a CUDA context.
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/baseline")
+foreach(file solid.cu triangle.cuh)
+    execute_process(COMMAND git show "phase2-profiler-ready:native/collision/${file}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_FILE "${CMAKE_CURRENT_BINARY_DIR}/baseline/${file}"
+        COMMAND_ERROR_IS_FATAL ANY)
+endforeach()
+add_library(cpu_compare SHARED cpu_compare.cpp)
+target_include_directories(cpu_compare PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${src}/collision")
+target_compile_options(cpu_compare PRIVATE -ffp-contract=off)
