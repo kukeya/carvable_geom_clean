@@ -9,12 +9,16 @@
 #include <string>
 #include <vector>
 
+#ifdef CG_COLLISION_TEST_ONLY
+#define CG_UNITS(X) X(solid)
+#else
 #define CG_UNITS(X) \
   X(gpu_geometry) X(source_band) X(seed_cache) X(seed_cache_float) X(solid) X(rays0) X(rays1) \
   X(band_cache) X(geometry) X(ray_sign) X(batch) X(precise) X(memory_extend) X(repair_offset) \
   X(jacobi) X(solid_margin) X(shadow) X(shaft_ray) X(stepped) X(exact_distance) X(local_drop_kernel) \
   X(d0_certificate) X(disjoint) X(fast_stops) X(mesh_distance_guard) X(near_changed) \
   X(platform_distance) X(redistance) X(sampling_ops) X(seed_mesh) X(stop_heights) X(verify_guard) X(wave_bnb)
+#endif
 #define CG_DECLARE(name) extern "C" const unsigned char _binary_##name##_cubin_start[];
 CG_UNITS(CG_DECLARE)
 

@@ -5,7 +5,7 @@ from bootstrap import HERE
 import time
 import numpy as np
 import cupy as cp
-from gpu_geometry import _bvh
+from gpu_geometry import _bvh, collision_boxes
 from tool_geometry import ToolGeometry
 from optix_backend import OptixScene
 
@@ -23,12 +23,23 @@ class SolidScene:
         order, tree, self.max_depth = _bvh(triangles, leaf_size)
         if self.max_depth >= 60: raise ValueError('BVH stack overflow')
         inverse = np.empty(len(order), np.int32); inverse[order] = np.arange(len(order))
-        self.arrays = [cp.asarray(np.ascontiguousarray(x)) for x in [triangles[order], order, *tree.values()]]
+        ordered = triangles[order]
+        self.arrays = [cp.asarray(np.ascontiguousarray(x)) for x in [ordered, order, *tree.values()]]
         self.inverse = cp.asarray(inverse)
         tool = ToolGeometry(); self.metadata = tool.metadata()
         self.R = self.metadata['shaft_radius_model']; self.L = self.metadata['tool_length_model']
         self.H = self.metadata['holder_outer_radius_mm']*self.metadata['scale']
         self.guard = 4096*np.finfo(float).eps*max(1.,float(np.abs(self.vertices).max()),self.H,self.L)
+        # The extra margin only increases the set reaching double precision.
+        extent = max(1., float(np.abs(self.vertices).max()), self.R, self.L, self.H)
+        if extent <= 1.e10:
+            self.boxes = (cp.asarray(collision_boxes(tree['lows'], tree['highs'])),
+                          cp.asarray(collision_boxes(ordered.min(1), ordered.max(1))))
+            pad = max(.001 * tool.scale, 256 * np.finfo(np.float32).eps * extent)
+            self.margin = np.nextafter(np.float32(self.guard + pad), np.float32(np.inf))
+        else:
+            self.boxes = (cp.empty(1, cp.float32),) * 2
+            self.margin = np.float32(0)
         self.kernel = _cg.kernel('solid', 'solid_query')
         t = time.perf_counter(); self.kernel.compile(); self.compile_seconds = time.perf_counter()-t
         cp.cuda.get_current_stream().synchronize()
@@ -45,7 +56,12 @@ class SolidScene:
         if hit.shape!=(n,) or np.any(hit>=len(self.faces)) or np.any(hit<-1): raise ValueError('invalid hit faces')
         out=[cp.empty(n,cp.int32),cp.empty(n,cp.int32),cp.empty(n,cp.int32),cp.empty((n,3),cp.float64),cp.empty(n,cp.float64),cp.empty(n,cp.int32),cp.empty(n,cp.int32)]
         a,b=cp.cuda.Event(),cp.cuda.Event();a.record()
-        if n:self.kernel(((n+127)//128,),(128,),(*self.arrays,cp.asarray(q),cp.asarray(d),cp.asarray(hit),self.inverse,np.int32(n),np.int32(direct),np.float64(self.R),np.float64(self.L),np.float64(self.H),np.float64(self.guard),*out))
+        if n:
+            self.kernel(((n+127)//128,), (128,), (
+                *self.arrays, cp.asarray(q), cp.asarray(d), cp.asarray(hit),
+                self.inverse, *self.boxes, self.margin, np.int32(n), np.int32(direct),
+                np.float64(self.R), np.float64(self.L), np.float64(self.H),
+                np.float64(self.guard), *out))
         b.record();b.synchronize();self.kernel_seconds+=cp.cuda.get_elapsed_time(a,b)/1000
         result=dict(zip(['status','face','component','witness','depth','node_visits','triangle_tests'],[cp.asnumpy(x) for x in out]))
         result['clear']=result['status']==0; result['unknown']=result['status']==2
@@ -54,6 +70,8 @@ class SolidScene:
 
 
 class HybridScene:
+    broad_limit = 32768
+
     def __init__(self, vertices, faces):
         t=time.perf_counter(); self.solid=SolidScene(vertices,faces)
         tool=ToolGeometry(); self.axes,self.offsets=tool.axes_offsets()
@@ -66,19 +84,29 @@ class HybridScene:
 
     def query(self, centres, choices):
         t=time.perf_counter();q=np.ascontiguousarray(centres,np.float64);c=np.asarray(choices,np.int32)
-        start=time.perf_counter();sparse=self.optix.query(q,c);self.optix_seconds+=time.perf_counter()-start
-        records=sparse['records']; n=len(q)
+        n=len(q)
         result=dict(status=np.zeros(n,np.int32),face=np.full(n,-1,np.int32),component=np.full(n,-1,np.int32),
                     witness=np.zeros((n,3)),depth=np.zeros(n),node_visits=np.zeros(n,np.int32),triangle_tests=np.zeros(n,np.int32))
-        hits=np.flatnonzero(~sparse['direction_clear'])
-        # A float32 ray hit is only an accelerator. Validate the actual triangle
-        # against float64 solid geometry before it can reject a placement.
-        if len(hits):
-            start=time.perf_counter()
-            verified=self.solid.query(q[hits],self.axes[c[hits]],records['primitive'][hits])
-            self.verify_seconds+=time.perf_counter()-start
-            for k in result: result[k][hits]=verified[k]
-            self.hit_verification_fail+=int((verified['status']!=1).sum())
+        sparse_clear = np.empty(n, dtype=bool)
+        for start in range(0, n, self.broad_limit):
+            chunk = slice(start, start + self.broad_limit)
+            tick = time.perf_counter()
+            sparse = self.optix.query(q[chunk], c[chunk])
+            self.optix_seconds += time.perf_counter() - tick
+            sparse_clear[chunk] = sparse['direction_clear']
+            local = np.flatnonzero(~sparse_clear[chunk])
+            if not len(local):
+                continue
+            hits = start + local
+            tick = time.perf_counter()
+            verified = self.solid.query(q[hits], self.axes[c[hits]],
+                                        sparse['records']['primitive'][local])
+            self.verify_seconds += time.perf_counter() - tick
+            for key in result:
+                result[key][hits] = verified[key]
+            self.hit_verification_fail += int((verified['status'] != 1).sum())
+        # Only a confirmed collision can bypass the complete FP64 test.
+        # Stable compaction across chunk boundaries retains the original order.
         active=np.flatnonzero(result['status']!=1)
         if len(active):
             start=time.perf_counter()
@@ -87,9 +115,9 @@ class HybridScene:
             self.profiles.append(dict(n=len(active),seconds=time.perf_counter()-start,nodes=int(full['node_visits'].sum()),max_nodes=int(full['node_visits'].max()),triangles=int(full['triangle_tests'].sum()),max_triangles=int(full['triangle_tests'].max())))
             for k in result: result[k][active]=full[k]
             self.full_queries+=len(active)
-            self.ray_pass_full_fail+=int(((full['status']==1)&sparse['direction_clear'][active]).sum())
+            self.ray_pass_full_fail+=int(((full['status']==1)&sparse_clear[active]).sum())
         result['clear']=result['status']==0;result['unknown']=result['status']==2
-        result['sparse_clear']=sparse['direction_clear']
+        result['sparse_clear']=sparse_clear
         self.calls+=1;self.wall_seconds+=time.perf_counter()-t
         return result
 

@@ -60,6 +60,15 @@ def _bvh_arrays(tmin,tmax,centres,leaf_size):
     return ids,lows[:used],highs[:used],left[:used],right[:used],starts[:used],counts[:used],maxdepth
 
 
+def collision_boxes(lo, hi):
+    """Packed pairs of float3. Enclose both original endpoints after rounding."""
+    boxes = np.empty((len(lo), 2, 3), dtype=np.float32)
+    boxes[:, 0] = (lo + hi) * .5
+    extent = np.maximum(hi - boxes[:, 0], boxes[:, 0] - lo)
+    boxes[:, 1] = np.nextafter(extent.astype(np.float32), np.float32(np.inf))
+    return boxes
+
+
 def _bvh(tris,leaf_size):
     tmin=tris.min(axis=1);tmax=tris.max(axis=1);centres=(tmin+tmax)/2
     values=_bvh_arrays(tmin,tmax,centres,leaf_size)
