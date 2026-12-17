@@ -1,5 +1,6 @@
-"""CGAL union of oriented closed meshes and geometric monotonicity checks."""
+"""Audited union of oriented closed meshes and geometric monotonicity checks."""
 from pathlib import Path
+from time import perf_counter
 
 import igl
 import numpy as np
@@ -464,8 +465,51 @@ def _audit_monotonicity(vertices, candidate_v, candidate_f, label, *, winding=Fa
     return float(distance.max())
 
 
-def _union_candidate(V, F, A, B, old, previous, increment, state):
-    U, G, provenance = _cgal().mesh_boolean(V, F, A, B, "union")
+def _manifold_union(V, F, A, B, guard_shape):
+    """Mesh64 only. Keep the two overlapping additives separate until union."""
+    import manifold3d as m
+
+    def operand(v, f, first):
+        ids = np.arange(first, first + len(f), dtype=np.uint64)
+        solid = m.Manifold(m.Mesh64(np.ascontiguousarray(v, dtype=np.float64),
+                                   np.ascontiguousarray(f, dtype=np.uint64), face_id=ids))
+        if solid.status() != m.Error.NoError:
+            raise ValueError(f"Invalid Mesh64 operand: {solid.status()}")
+        # Preserve coordinates, winding and source face IDs, including coplanar faces.
+        roundtrip = solid.to_mesh64()
+        mapped = np.asarray(roundtrip.face_id, dtype=np.int64) - first
+        if not np.array_equal(np.sort(mapped), np.arange(len(f))):
+            raise ValueError("Mesh64 lost input faces")
+        if not np.array_equal(roundtrip.vert_properties[roundtrip.tri_verts], v[f[mapped]]):
+            raise ValueError("Mesh64 changed input triangle coordinates")
+        return solid
+
+    nv, nf = guard_shape
+    result = operand(V, F, 0)
+    if nf:
+        result = result + operand(A[:nv], B[:nf], len(F))
+    if nf < len(B):
+        result = result + operand(A[nv:], B[nf:] - nv, len(F) + nf)
+    if result.status() != m.Error.NoError or result.is_empty():
+        raise ValueError(f"Manifold union failed: {result.status()}")
+    mesh = result.to_mesh64()
+    provenance = np.asarray(mesh.face_id, dtype=np.int64)
+    if (len(provenance) != len(mesh.tri_verts) or np.any(provenance < 0)
+            or np.any(provenance >= len(F) + len(B))):
+        raise ValueError("Missing Boolean face provenance")
+    return (np.array(mesh.vert_properties, dtype=np.float64, order="C"),
+            np.array(mesh.tri_verts, dtype=np.int64, order="C"), provenance)
+
+
+def _union_candidate(V, F, A, B, old, previous, increment, state, backend, guard_shape):
+    start = perf_counter()
+    if backend == "manifold":
+        U, G, provenance = _manifold_union(V, F, A, B, guard_shape)
+    elif backend == "cgal":
+        U, G, provenance = _cgal().mesh_boolean(V, F, A, B, "union")
+    else:
+        raise ValueError(f"Unsupported Boolean backend {backend}")
+    seconds = perf_counter() - start
     state.update(vertices=U, faces=G)
     roi = _change_box(V, F, U, G, provenance)
     lo, hi = A.min(axis=0), A.max(axis=0)
@@ -517,6 +561,10 @@ def _union_candidate(V, F, A, B, old, previous, increment, state):
         same_volume = abs(result["volume_mm3"] - prior["volume_mm3"]) <= 1e-8
         same_surface = same_volume and _same_triangles_in_box(P, Q, U, G, increment)
         roi = None if same_surface else increment
+    cleanup.update(backend=backend, engine_seconds=seconds, input_faces=[len(F), len(B)],
+                   old_volume_mm3=old["volume_mm3"], outside_unchanged=True,
+                   roi_coordinates_checked=True, volume_nondecreasing=True,
+                   monotonicity_checked=True)
     cleanup["change_bbox_mm"] = roi.tolist() if roi is not None else None
     return U, G, roi, cleanup
 
@@ -533,7 +581,7 @@ def _same_triangles_in_box(V, F, U, G, box):
 def boolean_union_D(V_D, F_D, V_add, F_add, *, diagnostic_dir=None,
                     additions_overlap=False, return_report=False,
                     previous_mesh=None, increment_bbox=None,
-                    retry_micro_intersections=False):
+                    retry_micro_intersections=False, backend="cgal", guard_shape=(0, 0)):
     """Union D and material additions with hard closed-surface audits.
 
     A fresh union against an immutable D0 also accepts the previous committed
@@ -573,7 +621,8 @@ def boolean_union_D(V_D, F_D, V_add, F_add, *, diagnostic_dir=None,
             try:
                 if i:
                     audit_mesh(attempted, B, check_self_intersections=not additions_overlap)
-                U, G, roi, cleanup = _union_candidate(V, F, attempted, B, old, previous, increment, state)
+                U, G, roi, cleanup = _union_candidate(
+                    V, F, attempted, B, old, previous, increment, state, backend, guard_shape)
             except (ValueError, RuntimeError) as exc:
                 entry["error"] = str(exc)
                 if i == 0 and retry_micro_intersections:
